@@ -6,6 +6,9 @@ name: Build firmware
 on:
   push:
     branches: [386-custom]
+    # Notes-only pushes should not start (or cancel) a firmware build.
+    paths-ignore:
+      - 'custom/**'
   workflow_dispatch:
 
 permissions:
