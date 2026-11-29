@@ -54,6 +54,7 @@ jobs:
             release/src-rt-6.x.4708
             release/src-rt-7.14.114.x
             tools
+            custom
 
       - name: Check out toolchain
         uses: actions/checkout@v4
@@ -103,10 +104,21 @@ jobs:
         if: failure()
         run: tail -n 300 "$GITHUB_WORKSPACE/build.log" || true
 
+      # Report-only for now: the checks are new and have not been tuned
+      # against a known-good image yet.
+      - name: Inspect root filesystem
+        continue-on-error: true
+        run: |
+          python3 amng/custom/ci/inspect_rootfs.py \
+            "amng/$SDK_DIR/router/arm-uclibc/target" \
+            amng/custom/ci/expected-versions.txt | tee inspect-report.txt
+          exit "${PIPESTATUS[0]}"
+
       - name: Collect image
         run: |
           mkdir out
           cp amng/$SDK_DIR/image/*.trx out/
+          cp inspect-report.txt out/ 2>/dev/null || true
           cd out
           sha256sum *.trx | tee sha256sums.txt
           ls -l

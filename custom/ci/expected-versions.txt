@@ -1,0 +1,11 @@
+# Component versions the built image is expected to contain.
+# Update the matching line whenever a component is ported to a new version.
+# OpenSSL stays at 1.1.1w; its CVE fixes are backports and do not change it.
+openssl    1.1.1w
+dropbear   2026.94
+dnsmasq    2.93
+curl       8.17.0
+openvpn    2.6.19
+miniupnpd  2.3.11
+zlib       1.3.2
+wget       1.25.0
