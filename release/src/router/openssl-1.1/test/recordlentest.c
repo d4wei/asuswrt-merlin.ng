@@ -15,6 +15,11 @@
 #include "ssltestlib.h"
 #include "testutil.h"
 
+/* TEST_skip() only exists in OpenSSL 3.x; a skipped case counts as a pass. */
+#ifndef TEST_skip
+# define TEST_skip(msg) (TEST_info("skipped: %s", (msg)), 1)
+#endif
+
 static char *cert = NULL;
 static char *privkey = NULL;
 
