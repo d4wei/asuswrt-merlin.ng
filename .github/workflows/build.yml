@@ -1,0 +1,104 @@
+name: Build firmware
+
+# Builds the SDK 7.14 (RT-AC3100 / RT-AC5300) images inside upstream's
+# Ubuntu 20.04 build container.
+
+on:
+  push:
+    branches: [386-custom]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_IMAGE: ghcr.io/asuswrt-merlin/fw-build:20.04
+  TOOLCHAINS_REPO: Asuswrt-Merlin/am-toolchains
+  TOOLCHAINS_REF: 534d20bd56e90838e4aeeacfcd9cb80199545ac1
+  SDK_DIR: release/src-rt-7.14.114.x/src
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [rt-ac3100, rt-ac5300]
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The tree must sit next to am-toolchains: the SDK's toolchains symlink
+      # points at ../../../am-toolchains/brcm-arm-sdk.
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          path: amng
+          fetch-depth: 1
+          sparse-checkout: |
+            release/image
+            release/src
+            release/src-rt
+            release/src-rt-6.x.4708
+            release/src-rt-7.14.114.x
+            tools
+
+      - name: Check out toolchain
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TOOLCHAINS_REPO }}
+          ref: ${{ env.TOOLCHAINS_REF }}
+          path: am-toolchains
+          fetch-depth: 1
+          sparse-checkout: |
+            brcm-arm-sdk
+
+      - name: Build ${{ matrix.target }}
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e TZ=UTC \
+            -v /etc/passwd:/etc/passwd:ro \
+            -v /etc/group:/etc/group:ro \
+            -v "$GITHUB_WORKSPACE:/workspace/build" \
+            -v "$GITHUB_WORKSPACE/am-toolchains/brcm-arm-sdk/hndtools-arm-linux-2.6.36-uclibc-4.5.3:/opt/brcm-arm:ro" \
+            -w "/workspace/build/amng/$SDK_DIR" \
+            "$BUILD_IMAGE" \
+            make "${{ matrix.target }}" > "$GITHUB_WORKSPACE/build.log" 2>&1
+          tail -n 40 "$GITHUB_WORKSPACE/build.log"
+
+      - name: Show build log tail on failure
+        if: failure()
+        run: tail -n 300 "$GITHUB_WORKSPACE/build.log" || true
+
+      - name: Collect image
+        run: |
+          mkdir out
+          cp amng/$SDK_DIR/image/*.trx out/
+          cd out
+          sha256sum *.trx | tee sha256sums.txt
+          ls -l
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}-firmware
+          path: out/
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}-build-log
+          path: build.log
+          if-no-files-found: ignore
