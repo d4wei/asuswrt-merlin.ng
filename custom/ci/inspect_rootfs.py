@@ -27,10 +27,13 @@ import sys
 # label, file name pattern, regex over the file's bytes (group 1 = version)
 VERSION_PROBES = [
     ("openssl", r"^libcrypto\.so\.1\.1$", rb"OpenSSL (1\.1\.1[a-z]*) "),
-    ("dropbear", r"^dropbearmulti$", rb"SSH-2\.0-dropbear_([0-9.]+)"),
+    # The banner may omit the version, so look for the bare version string.
+    ("dropbear", r"^dropbearmulti$", rb"(?:dropbear_|\x00)(20[2-9][0-9]\.[0-9]{2,3})\x00"),
     ("dnsmasq", r"^dnsmasq$", rb"\x00(2\.[0-9]{2}[0-9A-Za-z.-]{0,12})\x00"),
     ("curl", r"^libcurl\.so[0-9.]*$", rb"libcurl/([0-9.]+)"),
-    ("openvpn", r"^openvpn$", rb"OpenVPN ([0-9]+\.[0-9]+\.[0-9]+)"),
+    # The title string is followed by the target triple; other mentions of
+    # "OpenVPN x.y.z" in help text are not.
+    ("openvpn", r"^openvpn$", rb"OpenVPN ([0-9]+\.[0-9]+\.[0-9]+) [a-z0-9_]+-[a-z0-9_]+-"),
     ("miniupnpd", r"^miniupnpd$", rb"MiniUPnPd/([0-9.]+)"),
     ("zlib", r"^libz\.so[0-9.]*$", rb"(?:deflate|inflate) ([0-9]+\.[0-9.]+) Copyright"),
     ("wget", r"^wget$", rb"\x00(1\.[0-9]{2}(?:\.[0-9]+)?)\x00"),
