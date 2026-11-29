@@ -66,12 +66,21 @@ jobs:
       # which the upstream image does not ship.
       - name: Prepare build image
         run: |
-          docker build -t fw-build-sdk7 - <<EOF
+          cat > Dockerfile.sdk7 <<EOF
           FROM $BUILD_IMAGE
-          RUN dpkg --add-architecture i386 && apt-get update && \
-              DEBIAN_FRONTEND=noninteractive apt-get install -y libelf1:i386 zlib1g:i386 && \
+          RUN dpkg --add-architecture i386 && \
+              apt-get -o Acquire::Retries=5 update && \
+              DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y libelf1:i386 zlib1g:i386 && \
               rm -rf /var/lib/apt/lists/*
           EOF
+          # The Ubuntu mirrors drop connections now and then, which leaves a
+          # partial package index and an unsatisfiable install; start over.
+          for attempt in 1 2 3 4 5; do
+            docker build --no-cache -t fw-build-sdk7 -f Dockerfile.sdk7 . && exit 0
+            echo "Image build failed (attempt $attempt), retrying in 30s"
+            sleep 30
+          done
+          exit 1
 
       - name: Build ${{ matrix.target }}
         run: |
