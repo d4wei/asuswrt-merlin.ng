@@ -62,6 +62,17 @@ jobs:
           sparse-checkout: |
             brcm-arm-sdk
 
+      # The SDK 6/7 cross-compiler is a 32-bit binary linked against libelf,
+      # which the upstream image does not ship.
+      - name: Prepare build image
+        run: |
+          docker build -t fw-build-sdk7 - <<EOF
+          FROM $BUILD_IMAGE
+          RUN dpkg --add-architecture i386 && apt-get update && \
+              DEBIAN_FRONTEND=noninteractive apt-get install -y libelf1:i386 zlib1g:i386 && \
+              rm -rf /var/lib/apt/lists/*
+          EOF
+
       - name: Build ${{ matrix.target }}
         run: |
           docker run --rm \
@@ -72,7 +83,7 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace/build" \
             -v "$GITHUB_WORKSPACE/am-toolchains/brcm-arm-sdk/hndtools-arm-linux-2.6.36-uclibc-4.5.3:/opt/brcm-arm:ro" \
             -w "/workspace/build/amng/$SDK_DIR" \
-            "$BUILD_IMAGE" \
+            fw-build-sdk7 \
             make "${{ matrix.target }}" > "$GITHUB_WORKSPACE/build.log" 2>&1
           tail -n 40 "$GITHUB_WORKSPACE/build.log"
 
