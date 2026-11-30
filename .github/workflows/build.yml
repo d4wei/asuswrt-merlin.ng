@@ -1,14 +1,20 @@
 name: Build firmware
 
 # Builds the SDK 7.14 (RT-AC3100 / RT-AC5300) images inside upstream's
-# Ubuntu 20.04 build container.
+# Ubuntu 20.04 build container, then inspects what was built. A firmware
+# image is only published when the inspection passes.
+#
+# Known limits on reproducibility: the firmware embeds its build time, and
+# the two 32-bit packages added to the build image come from the live Ubuntu
+# archive. Two builds of one commit are therefore not byte-identical.
 
 on:
   push:
     branches: [386-custom]
     # Notes-only pushes should not start (or cancel) a firmware build.
+    # Changes to the checks under custom/ci do.
     paths-ignore:
-      - 'custom/**'
+      - 'custom/*.md'
   workflow_dispatch:
 
 permissions:
@@ -19,7 +25,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BUILD_IMAGE: ghcr.io/asuswrt-merlin/fw-build:20.04
+  # Upstream's fw-build:20.04, pinned by digest. To move to a newer build of
+  # the image, read the digest of the 20.04 tag and replace it here.
+  BUILD_IMAGE: ghcr.io/asuswrt-merlin/fw-build@sha256:8799fed08cf8fa4ca70147409897527f6438651dbb905b2cb785e837114043a9
   TOOLCHAINS_REPO: Asuswrt-Merlin/am-toolchains
   TOOLCHAINS_REF: 534d20bd56e90838e4aeeacfcd9cb80199545ac1
   SDK_DIR: release/src-rt-7.14.114.x/src
@@ -32,7 +40,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [rt-ac3100, rt-ac5300]
+        include:
+          - target: rt-ac3100
+            model: RT-AC3100
+          - target: rt-ac5300
+            model: RT-AC5300
 
     steps:
       - name: Free disk space
@@ -43,7 +55,7 @@ jobs:
       # The tree must sit next to am-toolchains: the SDK's toolchains symlink
       # points at ../../../am-toolchains/brcm-arm-sdk.
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: amng
           fetch-depth: 1
@@ -57,7 +69,7 @@ jobs:
             custom
 
       - name: Check out toolchain
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.TOOLCHAINS_REPO }}
           ref: ${{ env.TOOLCHAINS_REF }}
@@ -72,9 +84,9 @@ jobs:
         run: |
           cat > Dockerfile.sdk7 <<EOF
           FROM $BUILD_IMAGE
-          RUN dpkg --add-architecture i386 && \
-              apt-get -o Acquire::Retries=5 update && \
-              DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y libelf1:i386 zlib1g:i386 && \
+          RUN dpkg --add-architecture i386 && \\
+              apt-get -o Acquire::Retries=5 update && \\
+              DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y libelf1:i386 zlib1g:i386 && \\
               rm -rf /var/lib/apt/lists/*
           EOF
           # The Ubuntu mirrors drop connections now and then, which leaves a
@@ -104,36 +116,71 @@ jobs:
         if: failure()
         run: tail -n 300 "$GITHUB_WORKSPACE/build.log" || true
 
-      # Report-only for now: the checks are new and have not been tuned
-      # against a known-good image yet.
-      - name: Inspect root filesystem
-        continue-on-error: true
-        run: |
-          python3 amng/custom/ci/inspect_rootfs.py \
-            "amng/$SDK_DIR/router/arm-uclibc/target" \
-            amng/custom/ci/expected-versions.txt | tee inspect-report.txt
-          exit "${PIPESTATUS[0]}"
-
-      - name: Collect image
-        run: |
-          mkdir out
-          cp amng/$SDK_DIR/image/*.trx out/
-          cp inspect-report.txt out/ 2>/dev/null || true
-          cd out
-          sha256sum *.trx | tee sha256sums.txt
-          ls -l
-
-      - name: Upload image
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.target }}-firmware
-          path: out/
-          if-no-files-found: error
-
       - name: Upload build log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}-build-log
           path: build.log
           if-no-files-found: ignore
+
+      # Exactly one image, named for this model, must come out of the build.
+      - name: Collect image
+        run: |
+          mkdir out
+          shopt -s nullglob
+          images=(amng/$SDK_DIR/image/${{ matrix.model }}_*.trx)
+          if [ "${#images[@]}" -ne 1 ]; then
+            echo "Expected one ${{ matrix.model }} image, found ${#images[@]}: ${images[*]}"
+            exit 1
+          fi
+          cp "${images[0]}" out/
+          (cd out && sha256sum *.trx | tee sha256sums.txt)
+
+      # Inspects the staged root filesystem and checks that the collected
+      # image is the one packed from it.
+      - name: Inspect build
+        run: |
+          set -o pipefail
+          python3 amng/custom/ci/inspect_rootfs.py \
+            "amng/$SDK_DIR/router/arm-uclibc/target" \
+            --expected amng/custom/ci/expected-versions.txt \
+            --required amng/custom/ci/required-paths.txt \
+            --known-issues amng/custom/ci/known-issues.txt \
+            --trx out/*.trx \
+            --rootfs-image "amng/$SDK_DIR/router/arm-uclibc/target.image" \
+            --model "${{ matrix.model }}" | tee inspect-report.txt
+
+      - name: Upload inspection report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.target }}-inspection
+          path: inspect-report.txt
+          if-no-files-found: ignore
+
+      # Kept briefly so the checks can be rerun and tuned without a rebuild.
+      - name: Pack root filesystem
+        if: always()
+        run: |
+          dir="amng/$SDK_DIR/router/arm-uclibc/target"
+          [ -d "$dir" ] && tar -C "$dir" -czf rootfs.tar.gz . || true
+
+      - name: Upload root filesystem
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.target }}-rootfs
+          path: rootfs.tar.gz
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # Only reached when the inspection passed.
+      - name: Upload image
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.target }}-firmware
+          path: |
+            out/
+            inspect-report.txt
+          if-no-files-found: error

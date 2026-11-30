@@ -1,0 +1,15 @@
+# Paths that must exist in the image, after following symlinks.
+# A missing entry here means a core service cannot start.
+/sbin/rc
+/usr/sbin/httpd
+/usr/sbin/dnsmasq
+/usr/sbin/dropbear
+/usr/bin/dropbearmulti
+/usr/sbin/miniupnpd
+/usr/sbin/cfg_server
+/usr/sbin/networkmap
+/usr/lib/libcrypto.so.1.1
+/usr/lib/libssl.so.1.1
+/usr/lib/libcurl.so.4
+/lib/libc.so.0
+/lib/ld-uClibc.so.0

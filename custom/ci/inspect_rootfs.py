@@ -1,209 +1,424 @@
 #!/usr/bin/env python3
-"""Inspect the staged root filesystem of a firmware build.
+"""Inspect a firmware build: the staged root filesystem and the packed image.
 
-Usage: inspect_rootfs.py <rootfs-dir> [expected-versions-file]
+Usage:
+  inspect_rootfs.py <rootfs-dir> [--expected FILE] [--required FILE]
+                    [--known-issues FILE]
+                    [--trx FILE --rootfs-image FILE --model NAME]
 
-Two checks, both written to stdout as a plain-text report:
+Checks, written to stdout as a plain-text report:
 
-1. Component versions. Looks for version strings inside the built binaries and
-   compares them with the expected values, so a port that silently failed to
-   land in the image is noticed.
+1. Required paths. Every path in the required list must resolve, through
+   symlinks, to a file inside the image.
+2. Component versions. Version strings inside the built binaries are compared
+   with the expected values, so a port that did not land is noticed.
+3. ELF sanity and linkage, resolved the way the target's loader would:
+   - every ELF must parse and be 32-bit little-endian ARM;
+   - an executable's interpreter must exist in the image;
+   - every needed library must be found by file name in the library search
+     path (following symlinks), never by its internal name alone;
+   - every symbol an executable imports must be exported by a library in
+     that executable's own dependency closure.
+   Shared objects loaded as plugins may import symbols from the program that
+   loads them, so for those a symbol is only reported when nothing in the
+   image exports it.
+4. Packed image (optional). The .trx must have a valid header and checksum,
+   carry the expected model name, and contain the exact root filesystem
+   image that was built from the inspected directory.
 
-2. Shared-library linkage. For every ELF file, each library it needs must
-   exist in the image, and each symbol it imports must be exported by some
-   library in the image. This is what tells us whether the closed-source
-   vendor binaries still fit the libraries after an update.
+Problems listed in the known-issues file (one report line per entry) are
+shown but do not fail the run; they record defects already present in the
+unmodified firmware. Exit status is 1 if any other problem is found.
 
-Exit status is 1 if any version differs from the expected one or any library
-or symbol is missing, else 0. Uses `readelf` from the host binutils, which
-reads ARM files regardless of the host architecture.
+No external tools are used; ELF and TRX structures are parsed directly.
 """
 
+import argparse
 import os
 import re
-import subprocess
+import struct
 import sys
+import zlib
 
-# label, file name pattern, regex over the file's bytes (group 1 = version)
+LIB_DIRS = ["/lib", "/usr/lib"]
+
+# label, path pattern (matched against the in-image path), regex over the
+# file's bytes (group 1 = version)
 VERSION_PROBES = [
-    ("openssl", r"^libcrypto\.so\.1\.1$", rb"OpenSSL (1\.1\.1[a-z]*) "),
-    # The banner may omit the version, so look for the bare version string.
-    ("dropbear", r"^dropbearmulti$", rb"(?:dropbear_|\x00)(20[2-9][0-9]\.[0-9]{2,3})\x00"),
-    ("dnsmasq", r"^dnsmasq$", rb"\x00(2\.[0-9]{2}[0-9A-Za-z.-]{0,12})\x00"),
-    ("curl", r"^libcurl\.so[0-9.]*$", rb"libcurl/([0-9.]+)"),
+    ("openssl", r"/libcrypto\.so\.1\.1$", rb"OpenSSL (1\.1\.1[a-z]*) "),
+    ("libssl", r"/libssl\.so\.1\.1$", rb"OpenSSL (1\.1\.1[a-z]*) "),
+    # The SSH banner omits the version, so look for the bare version string.
+    ("dropbear", r"/dropbearmulti$", rb"(?:dropbear_|\x00)(20[2-9][0-9]\.[0-9]{2,3})\x00"),
+    ("dnsmasq", r"/dnsmasq$", rb"\x00(2\.[0-9]{2}[0-9A-Za-z.-]{0,12})\x00"),
+    ("curl", r"/libcurl\.so[0-9.]*$", rb"libcurl/([0-9.]+)"),
     # The title string is followed by the target triple; other mentions of
     # "OpenVPN x.y.z" in help text are not.
-    ("openvpn", r"^openvpn$", rb"OpenVPN ([0-9]+\.[0-9]+\.[0-9]+) [a-z0-9_]+-[a-z0-9_]+-"),
-    ("miniupnpd", r"^miniupnpd$", rb"MiniUPnPd/([0-9.]+)"),
-    ("zlib", r"^libz\.so[0-9.]*$", rb"(?:deflate|inflate) ([0-9]+\.[0-9.]+) Copyright"),
-    ("wget", r"^wget$", rb"\x00(1\.[0-9]{2}(?:\.[0-9]+)?)\x00"),
+    ("openvpn", r"/openvpn$", rb"OpenVPN ([0-9]+\.[0-9]+\.[0-9]+) [a-z0-9_]+-[a-z0-9_]+-"),
+    ("miniupnpd", r"/miniupnpd$", rb"MiniUPnPd/([0-9.]+)"),
+    ("zlib", r"/libz\.so[0-9.]*$", rb"(?:deflate|inflate) ([0-9]+\.[0-9.]+) Copyright"),
+    ("wget", r"/wget$", rb"\x00(1\.[0-9]{2}(?:\.[0-9]+)?)\x00"),
 ]
 
+PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
+DT_NEEDED, DT_HASH, DT_STRTAB, DT_SYMTAB = 1, 4, 5, 6
+DT_STRSZ, DT_SONAME, DT_RPATH, DT_RUNPATH = 10, 14, 15, 29
+ET_REL, ET_EXEC, ET_DYN = 1, 2, 3
+EM_ARM = 40
 
-def walk_files(root):
-    for dirpath, _dirs, files in os.walk(root):
-        for name in files:
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path) or not os.path.isfile(path):
+
+class ElfError(Exception):
+    pass
+
+
+class Elf:
+    """Just enough of a 32-bit little-endian ELF file for linkage checks."""
+
+    def __init__(self, data):
+        if len(data) < 52 or data[:4] != b"\x7fELF":
+            raise ElfError("not an ELF file")
+        if data[4] != 1 or data[5] != 1:
+            raise ElfError("not 32-bit little-endian")
+        (self.type, self.machine) = struct.unpack_from("<HH", data, 16)
+        (phoff,) = struct.unpack_from("<I", data, 28)
+        (phentsize, phnum) = struct.unpack_from("<HH", data, 42)
+        self.interp = None
+        self.needed, self.rpath, self.soname = [], [], None
+        self.defined, self.undefined = set(), set()
+        self.has_dynamic = False
+        if self.type == ET_REL:
+            return
+        loads, dynamic = [], None
+        for index in range(phnum):
+            off = phoff + index * phentsize
+            if off + 32 > len(data):
+                raise ElfError("program header table runs past end of file")
+            p_type, p_offset, p_vaddr, _pa, p_filesz, _memsz, _fl, _al = struct.unpack_from(
+                "<8I", data, off
+            )
+            if p_type == PT_LOAD:
+                loads.append((p_vaddr, p_offset, p_filesz))
+            elif p_type == PT_DYNAMIC:
+                dynamic = (p_offset, p_filesz)
+            elif p_type == PT_INTERP:
+                raw = data[p_offset : p_offset + p_filesz]
+                self.interp = raw.split(b"\x00")[0].decode("ascii", "replace")
+        if dynamic is None:
+            return
+        self.has_dynamic = True
+
+        def file_offset(vaddr):
+            for seg_vaddr, seg_offset, seg_size in loads:
+                if seg_vaddr <= vaddr < seg_vaddr + seg_size:
+                    return vaddr - seg_vaddr + seg_offset
+            raise ElfError("address 0x%x is not in any loaded segment" % vaddr)
+
+        entries = []
+        off, end = dynamic[0], dynamic[0] + dynamic[1]
+        if end > len(data):
+            raise ElfError("dynamic section runs past end of file")
+        while off + 8 <= end:
+            tag, value = struct.unpack_from("<II", data, off)
+            if tag == 0:
+                break
+            entries.append((tag, value))
+            off += 8
+        tags = dict(entries)
+        if DT_STRTAB not in tags or DT_SYMTAB not in tags:
+            raise ElfError("dynamic section has no string or symbol table")
+        strtab = file_offset(tags[DT_STRTAB])
+        strsz = tags.get(DT_STRSZ, 0)
+
+        def string(index):
+            if index >= strsz:
+                raise ElfError("string index outside the dynamic string table")
+            end_index = data.index(b"\x00", strtab + index)
+            return data[strtab + index : end_index].decode("ascii", "replace")
+
+        for tag, value in entries:
+            if tag == DT_NEEDED:
+                self.needed.append(string(value))
+            elif tag == DT_SONAME:
+                self.soname = string(value)
+            elif tag in (DT_RPATH, DT_RUNPATH):
+                self.rpath += [part for part in string(value).split(":") if part]
+
+        if DT_HASH not in tags:
+            raise ElfError("no DT_HASH table, cannot size the symbol table")
+        (_nbucket, nchain) = struct.unpack_from("<II", data, file_offset(tags[DT_HASH]))
+        symtab = file_offset(tags[DT_SYMTAB])
+        if symtab + nchain * 16 > len(data):
+            raise ElfError("symbol table runs past end of file")
+        for index in range(1, nchain):
+            st_name, _value, _size, st_info, _other, st_shndx = struct.unpack_from(
+                "<IIIBBH", data, symtab + index * 16
+            )
+            name = string(st_name)
+            if not name:
                 continue
-            yield path
+            binding = st_info >> 4
+            if st_shndx == 0:
+                if binding == 1:  # global; weak imports may stay unresolved
+                    self.undefined.add(name)
+            elif binding in (1, 2):
+                self.defined.add(name)
 
 
-def is_elf(path):
-    try:
-        with open(path, "rb") as handle:
-            return handle.read(4) == b"\x7fELF"
-    except OSError:
-        return False
+class Image:
+    """A root filesystem directory, with symlinks resolved inside it."""
+
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+
+    def resolve(self, path):
+        """Return the in-image path a path leads to, or None if it dangles."""
+        parts = [part for part in path.split("/") if part]
+        current = "/"
+        hops = 0
+        while parts:
+            part = parts.pop(0)
+            if part == ".":
+                continue
+            if part == "..":
+                current = os.path.dirname(current)
+                continue
+            candidate = os.path.join(current, part)
+            host = self.root + candidate
+            if os.path.islink(host):
+                hops += 1
+                if hops > 40:
+                    return None
+                target = os.readlink(host)
+                if target.startswith("/"):
+                    current = "/"
+                parts = [p for p in target.split("/") if p] + parts
+                continue
+            if not os.path.lexists(host):
+                return None
+            current = candidate
+        return current
+
+    def host(self, path):
+        return self.root + path
+
+    def is_file(self, path):
+        return path is not None and os.path.isfile(self.host(path))
+
+    def files(self):
+        for dirpath, _dirs, names in os.walk(self.root):
+            for name in sorted(names):
+                host = os.path.join(dirpath, name)
+                if os.path.islink(host) or not os.path.isfile(host):
+                    continue
+                yield host[len(self.root) :]
 
 
-def readelf(args, path):
-    result = subprocess.run(
-        ["readelf", "-W"] + args + [path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        universal_newlines=True,
-        errors="replace",
-    )
-    return result.stdout
+class Report:
+    def __init__(self, known):
+        self.known = known
+        self.failures = 0
+        self.accepted = 0
 
-
-def dynamic_info(path):
-    """Return (soname, needed list) from the dynamic section."""
-    soname, needed = None, []
-    for line in readelf(["-d"], path).splitlines():
-        match = re.search(r"\((NEEDED|SONAME)\).*\[(.+)\]", line)
-        if match and match.group(1) == "NEEDED":
-            needed.append(match.group(2))
-        elif match:
-            soname = match.group(2)
-    return soname, needed
-
-
-def dynamic_symbols(path):
-    """Return (defined, undefined) symbol name sets, ignoring weak imports."""
-    defined, undefined = set(), set()
-    for line in readelf(["--dyn-syms"], path).splitlines():
-        parts = line.split()
-        # Num: Value Size Type Bind Vis Ndx Name
-        if len(parts) < 8 or not parts[0].rstrip(":").isdigit():
-            continue
-        bind, index, name = parts[4], parts[6], parts[7].split("@")[0]
-        if not name:
-            continue
-        if index == "UND":
-            if bind != "WEAK":
-                undefined.add(name)
+    def problem(self, text):
+        if text in self.known:
+            self.accepted += 1
+            print("known    " + text)
         else:
-            defined.add(name)
-    return defined, undefined
+            self.failures += 1
+            print("PROBLEM  " + text)
 
 
-def check_versions(root, expected):
-    print("== Component versions ==")
-    problems = 0
-    names = {}
-    for path in walk_files(root):
-        names.setdefault(os.path.basename(path), path)
-    for label, name_pattern, regex in VERSION_PROBES:
-        found = None
-        for name, path in sorted(names.items()):
-            if not re.match(name_pattern, name):
+def read_list(path):
+    entries = []
+    if path:
+        with open(path) as handle:
+            for line in handle:
+                line = line.split("#")[0].strip()
+                if line:
+                    entries.append(line)
+    return entries
+
+
+def check_required(image, required, report):
+    print("== Required paths ==")
+    for path in required:
+        target = image.resolve(path)
+        if not image.is_file(target):
+            report.problem("required path %s is missing or dangling" % path)
+        else:
+            print("ok       %s%s" % (path, "" if target == path else " -> " + target))
+
+
+def check_versions(image, expected, report):
+    print("\n== Component versions ==")
+    paths = list(image.files())
+    for label, pattern, regex in VERSION_PROBES:
+        found, where = None, None
+        for path in paths:
+            if not re.search(pattern, path):
                 continue
-            with open(path, "rb") as handle:
+            where = path
+            with open(image.host(path), "rb") as handle:
                 match = re.search(regex, handle.read())
             if match:
                 found = match.group(1).decode("ascii", "replace")
                 break
         want = expected.get(label)
-        if found is None:
-            status = "NOT FOUND"
-            problems += 1
+        if where is None:
+            report.problem("version %s: no file matches %s" % (label, pattern))
+        elif found is None:
+            report.problem("version %s: no version string in %s" % (label, where))
         elif want is None:
-            status = "(no expectation)"
-        elif found == want:
-            status = "ok"
+            print("info     %-10s %s (no expectation)" % (label, found))
+        elif found != want:
+            report.problem("version %s: found %s, expected %s" % (label, found, want))
         else:
-            status = "MISMATCH, expected %s" % want
-            problems += 1
-        print("%-10s %-14s %s" % (label, found or "-", status))
-    libs = sorted(n for n in names if re.match(r"^lib(nettle|hogweed)\.so", n))
-    print("nettle     files: %s" % (", ".join(libs) or "none"))
-    return problems
+            print("ok       %-10s %s" % (label, found))
+    # dnsmasq links nettle statically, so there is no nettle file to probe;
+    # instead confirm DNSSEC support was actually compiled in.
+    for path in paths:
+        if path.endswith("/dnsmasq"):
+            with open(image.host(path), "rb") as handle:
+                blob = handle.read()
+            if b"no-DNSSEC" in blob or b"DNSSEC" not in blob:
+                report.problem("dnsmasq at %s was built without DNSSEC" % path)
+            else:
+                print("ok       dnsmasq    built with DNSSEC (nettle linked statically)")
 
 
-def check_linkage(root):
-    print("\n== Shared-library linkage ==")
-    elves = [p for p in walk_files(root) if is_elf(p)]
-    info = {}
-    providers = {}  # soname or file name -> path
-    for path in elves:
-        soname, needed = dynamic_info(path)
-        info[path] = needed
-        providers.setdefault(os.path.basename(path), path)
-        if soname:
-            providers.setdefault(soname, path)
-    # Symlinked names (libfoo.so.1 -> libfoo.so.1.2) also satisfy NEEDED.
-    for dirpath, _dirs, files in os.walk(root):
-        for name in files:
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path) and os.path.isfile(path):
-                providers.setdefault(name, os.path.realpath(path))
-
-    exports = {}
-
-    def exported(path):
-        if path not in exports:
-            exports[path] = dynamic_symbols(path)[0]
-        return exports[path]
-
-    all_exports = None
-    problems = 0
-    for path in sorted(elves):
-        needed = info[path]
-        if not needed:
+def check_elves(image, report):
+    print("\n== ELF sanity and linkage ==")
+    elves = {}
+    for path in image.files():
+        with open(image.host(path), "rb") as handle:
+            head = handle.read(4)
+            if head != b"\x7fELF":
+                continue
+            data = head + handle.read()
+        try:
+            elf = Elf(data)
+        except (ElfError, ValueError, struct.error) as error:
+            report.problem("%s: unreadable ELF (%s)" % (path, error))
             continue
-        rel = os.path.relpath(path, root)
-        missing_libs = [lib for lib in needed if lib not in providers]
-        for lib in missing_libs:
-            print("MISSING LIBRARY  %s needs %s" % (rel, lib))
-            problems += 1
-        available = set()
-        for lib in needed:
-            if lib in providers:
-                available |= exported(providers[lib])
-        unresolved = dynamic_symbols(path)[1] - available
-        if unresolved:
-            # A symbol may legitimately come from a library loaded indirectly
-            # or by the program that loads this plugin; only report it if no
-            # library in the whole image exports it.
-            if all_exports is None:
-                all_exports = set()
-                for other in elves:
-                    all_exports |= exported(other)
-            for symbol in sorted(unresolved - all_exports):
-                print("MISSING SYMBOL   %s imports %s" % (rel, symbol))
-                problems += 1
-    print("%d ELF files checked, %d problems" % (len(elves), problems))
-    return problems
+        if elf.type == ET_REL:
+            continue  # kernel modules and object files
+        if elf.machine != EM_ARM:
+            report.problem("%s: built for machine type %d, not ARM" % (path, elf.machine))
+            continue
+        elves[path] = elf
+
+    def find_library(name, origin):
+        for directory in elves[origin].rpath + LIB_DIRS:
+            target = image.resolve(directory.rstrip("/") + "/" + name)
+            if target in elves:
+                return target
+        return None
+
+    def closure(start):
+        seen, queue, missing = [], [start], []
+        while queue:
+            current = queue.pop(0)
+            for name in elves[current].needed:
+                target = find_library(name, current)
+                if target is None:
+                    missing.append((current, name))
+                elif target not in seen and target != start:
+                    seen.append(target)
+                    queue.append(target)
+        return seen, missing
+
+    everything = set()
+    for elf in elves.values():
+        everything |= elf.defined
+
+    checked = 0
+    for path in sorted(elves):
+        elf = elves[path]
+        if not elf.has_dynamic:
+            continue
+        checked += 1
+        if elf.interp is not None and image.resolve(elf.interp) not in elves:
+            report.problem("%s: interpreter %s is not in the image" % (path, elf.interp))
+        libraries, missing = closure(path)
+        for owner, name in missing:
+            via = "" if owner == path else " (via %s)" % owner
+            report.problem("%s: needs %s, not found in the library path%s" % (path, name, via))
+        available = set(elf.defined)
+        for library in libraries:
+            available |= elves[library].defined
+        if missing:
+            continue  # the missing library explains any unresolved symbols
+        unresolved = elf.undefined - available
+        if elf.interp is None:
+            # A plugin: the loading program may supply the rest.
+            unresolved -= everything
+        for symbol in sorted(unresolved):
+            report.problem("%s: imports %s, which nothing it loads exports" % (path, symbol))
+    print("%d dynamic ELF files checked" % checked)
+
+
+def check_trx(trx_path, rootfs_image, model, report):
+    print("\n== Packed image ==")
+    name = os.path.basename(trx_path)
+    if not name.upper().startswith(model.upper() + "_"):
+        report.problem("image file %s is not named for model %s" % (name, model))
+    with open(trx_path, "rb") as handle:
+        trx = handle.read()
+    if len(trx) < 28 or trx[:4] != b"HDR0":
+        report.problem("%s: not a TRX image (bad magic)" % name)
+        return
+    length, crc, _flags, off_a, off_b, off_c = struct.unpack_from("<6I", trx, 4)
+    if length > len(trx):
+        report.problem("%s: header length %d exceeds file size %d" % (name, length, len(trx)))
+        return
+    actual = ~zlib.crc32(trx[12:length]) & 0xFFFFFFFF
+    if actual != crc:
+        report.problem("%s: checksum mismatch (header %08x, computed %08x)" % (name, crc, actual))
+    else:
+        print("ok       header and checksum valid, %d bytes" % length)
+    if model.upper().encode("ascii") not in trx[-256:].upper() and model.upper().encode(
+        "ascii"
+    ) not in trx[:length].upper():
+        report.problem("%s: model name %s not found in the image" % (name, model))
+    with open(rootfs_image, "rb") as handle:
+        rootfs = handle.read()
+    position = -1
+    for offset in (off_a, off_b, off_c):
+        if offset and trx[offset : offset + len(rootfs)] == rootfs:
+            position = offset
+    if position < 0:
+        report.problem("%s: does not contain the root filesystem image that was built" % name)
+    else:
+        print("ok       contains the built root filesystem image at offset %d" % position)
 
 
 def main():
-    if len(sys.argv) < 2 or not os.path.isdir(sys.argv[1]):
-        print(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("rootfs")
+    parser.add_argument("--expected")
+    parser.add_argument("--required")
+    parser.add_argument("--known-issues")
+    parser.add_argument("--trx")
+    parser.add_argument("--rootfs-image")
+    parser.add_argument("--model")
+    args = parser.parse_args()
+    if not os.path.isdir(args.rootfs):
+        print("root filesystem directory %s does not exist" % args.rootfs)
         return 2
-    root = sys.argv[1]
-    expected = {}
-    if len(sys.argv) > 2:
-        with open(sys.argv[2]) as handle:
-            for line in handle:
-                line = line.split("#")[0].strip()
-                if line:
-                    label, version = line.split()
-                    expected[label] = version
-    problems = check_versions(root, expected)
-    problems += check_linkage(root)
-    return 1 if problems else 0
+    if args.trx and not (args.rootfs_image and args.model):
+        parser.error("--trx needs --rootfs-image and --model")
+
+    expected = dict(line.split()[:2] for line in read_list(args.expected))
+    report = Report(set(read_list(args.known_issues)))
+    image = Image(args.rootfs)
+
+    check_required(image, read_list(args.required), report)
+    check_versions(image, expected, report)
+    check_elves(image, report)
+    if args.trx:
+        check_trx(args.trx, args.rootfs_image, args.model, report)
+
+    print("\n%d problem(s), %d known issue(s) accepted" % (report.failures, report.accepted))
+    return 1 if report.failures else 0
 
 
 if __name__ == "__main__":
