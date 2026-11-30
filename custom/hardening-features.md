@@ -44,7 +44,7 @@ listening-port list taken from the live RT-AC5300.
 |---|---|---|
 | Firewall | on, including the IPv6 firewall | |
 | Web UI access from WAN | off | |
-| Trend Micro features (AiProtection, Traffic Analyzer, Adaptive QoS, Apps Analysis) | off, and the Trend Micro data-sharing agreement withdrawn | |
+| Trend Micro features: AiProtection, Traffic Analyzer, Adaptive QoS, Apps Analysis, Web History, and the Trend Micro parental controls (Web & Apps Filters) | all off, and the Trend Micro data-sharing agreement withdrawn. Any one of them keeps the engine loaded. Confirm on both routers after a reboot with `lsmod`: no DPI modules listed. A process or port list cannot show this | |
 | UPnP / NAT-PMP | off | |
 | WPS | off | |
 | Telnet | off | |
@@ -59,6 +59,12 @@ listening-port list taken from the live RT-AC5300.
 | SNMP, Tor | off | |
 | DDNS | off unless needed | |
 
+A factory reset undoes these. The firmware defaults switch WPS, UPnP and
+NAT-PMP back **on**, so this whole table must be rechecked after any reset and
+after re-pairing the AiMesh node, before the router goes back into service.
+Changing those three defaults in the build would remove that trap; it is a
+small change to `shared/defaults.c` and is not yet decided.
+
 ## 2. Build removals, in priority order
 
 Provisional. An item moves up if the live router shows it running or listening
@@ -66,16 +72,15 @@ while switched off, and drops out if it does not.
 
 | # | Feature | Flag | Why remove it from the image | Change risk | Decision | Done |
 |---|---|---|---|---|---|---|
-| 1 | ASUS Router app remote connection | `NATNL_AIHOME` | Closed tunnel client to ASUS servers; believed to run by default | Low | disable (build) | |
-| 2 | AiCloud | `WEBDAV`, `SMARTSYNCBASE`, `NATNL_AICLOUD` | Worst CVE history of anything here; upstream removed it in 3006.102.7 | Medium: web UI pages reference it | disable (build) | |
-| 3 | ASUS security daemon | `ASD` | Closed daemon that fetches and applies vendor rule files; runs by default | Low to medium | disable (build) | |
-| 4 | Alexa / IFTTT / Google Assistant | `ALEXA`, `IFTTT`, `GOOGLE_ASST` | Cloud control channels, never used | Low | disable (build) | |
-| 5 | Time Machine | `TIMEMACHINE` | netatalk 3.0.5 with serious known CVEs | Low | disable (build) | |
-| 6 | Samba | `SAMBA3` | Samba 3.6; a factory reset re-enables sharing | Medium: other USB features build on it | disable (build) | |
-| 7 | PPTP server | `ACCEL_PPTPD` | Broken protocol, never used | Low | disable (build) | |
-| 8 | WTFast, UU accelerator | `WTFAST`, `UUPLUGIN` | Third-party clients, never used | Low | disable (build) | |
-| 9 | Device discovery (`infosvr`) | none found yet | Always-on UDP 9999 service with a bad history; may be needed for AiMesh setup | Unknown: investigate first | disable (build) if AiMesh does not need it | |
-| 10 | Trend Micro engine | `BWDPI` | Closed kernel modules in the traffic path that can never be patched. Switching it off in settings unloads them, which gets most of the benefit; removing it from the build makes that permanent | High: tied into `rc`, QoS and many web UI pages through prebuilt objects | disable (setting) now, then disable (build) | |
+| 1 | ASUS Router app remote connection and AiCloud, as one change | `NATNL_AIHOME`, `NATNL_AICLOUD`, `WEBDAV`, `SMARTSYNCBASE` | Closed tunnel client to ASUS servers, believed to run by default; AiCloud has the worst CVE history of anything here and upstream removed it in 3006.102.7. The two tunnel flags share one build switch (`RTCONFIG_TUNNEL`, set last by the AIHOME block in `release/src-rt/Makefile`), so turning off AIHOME alone also disables AiCloud's tunnel. They cannot be removed as independent steps | Medium: web UI pages reference AiCloud | disable (build) | |
+| 2 | ASUS security daemon | `ASD` | Closed daemon that fetches and applies vendor rule files; runs by default | High as a flag: `ASD=n` also drops `libasc.so`, which the closed `networkmap` and `find_cap` binaries need to start, and AiMesh discovery depends on those. Stop the daemon but keep the library | disable (build), daemon only | |
+| 3 | Alexa / IFTTT / Google Assistant | `ALEXA`, `IFTTT`, `GOOGLE_ASST` | Cloud control channels, never used | Low | disable (build) | |
+| 4 | Time Machine | `TIMEMACHINE` | netatalk 3.0.5 with serious known CVEs | Low | disable (build) | |
+| 5 | Samba | `NO_SAMBA=y` | Samba 3.6; a factory reset re-enables sharing. `SAMBA3` only selects the version and does not remove the server | Medium: other USB features and WebDAV build on it | disable (build) | |
+| 6 | PPTP server | `ACCEL_PPTPD` | Broken protocol, never used | Low | disable (build) | |
+| 7 | WTFast, UU accelerator | `WTFAST`, `UUPLUGIN` | Third-party clients, never used | Low | disable (build) | |
+| 8 | Device discovery (`infosvr`) | none found yet | Always-on UDP 9999 service with a bad history; may be needed for AiMesh setup | Unknown: investigate first | disable (build) if AiMesh does not need it | |
+| 9 | Trend Micro engine | `BWDPI` | Closed kernel modules in the traffic path that can never be patched. Its `wred` and `dcd` daemons also carry their own embedded copies of old OpenSSL and zlib, which the library updates in this branch do not touch. Switching it off in settings unloads the modules, which gets most of the benefit; removing it from the build makes that permanent | High: tied into `rc`, QoS and many web UI pages through prebuilt objects, and `BWDPI=n` drops `libbwdpi.so`, which `networkmap` and `find_cap` need to start. Remove the engine but keep the library | disable (setting) now, then disable (build) | |
 
 Not worth removing unless the live check says otherwise: media server, NFS,
 printer server, USB modem support, SNMP, Tor, routing daemons, IPsec, OpenVPN,
@@ -83,6 +88,13 @@ Instant Guard, notification center. They are off by setting, and OpenVPN in
 particular is woven through the web UI.
 
 mDNS (`MDNS`) stays until it is known whether AiMesh depends on it.
+
+OpenVPN is a known gap. It is at 2.6.19; upstream moved to the 2.7 series,
+which fixes further CVEs in 2026 (certificate name checks, TLS session
+handling, tls-crypt-v2, auth tokens, NTLM proxy). None is reachable while no
+OpenVPN server or client is configured, which is the case here. Options are to
+move to 2.7 with the matching firmware changes, or to leave it; not yet
+decided.
 
 ## 3. Keep
 
@@ -92,6 +104,17 @@ mDNS (`MDNS`) stays until it is known whether AiMesh depends on it.
 | Firewall (netfilter / iptables) | core | The main protection from the internet; open source. See below |
 | Ookla speed test | `OOKLA` | Used occasionally; runs only on demand and only connects outbound |
 | Login brute-force protection | `PROTECTION_SERVER` | Defensive |
+
+## Before flashing
+
+- SSH: the updated dropbear no longer accepts RSA keys with SHA-1 signatures
+  or the group14-SHA-1 key exchange. If SSH is key-only, confirm the client
+  logs in with an Ed25519 key or RSA with SHA-2 first, or keep password login
+  enabled for the first boot.
+- DNSSEC: the root zone's signing key was replaced in 2026. Stock 386.14_2
+  only trusts the old key; this branch adds the new one. If DNSSEC validation
+  is on and lookups fail on stock today, that is why.
+- After flashing, and after any factory reset, recheck section 1.
 
 ## Firewall
 
