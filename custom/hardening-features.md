@@ -97,9 +97,13 @@ mDNS (`MDNS`) stays until it is known whether AiMesh depends on it.
 OpenVPN is a known gap. It is at 2.6.19; upstream moved to the 2.7 series,
 which fixes further CVEs in 2026 (certificate name checks, TLS session
 handling, tls-crypt-v2, auth tokens, NTLM proxy). None is reachable while no
-OpenVPN server or client is configured, which is the case here. Options are to
-move to 2.7 with the matching firmware changes, or to leave it; not yet
-decided.
+OpenVPN server or client is configured, which is the case here.
+
+Decided 2026-11-30: stay on 2.6.19 and do not port 2.7, since the feature is
+unused and the port would touch the firmware's VPN code and web UI. As a
+reminder, the OpenVPN server and client pages in the web UI carry a security
+notice. Remove that notice (in `www/Advanced_VPN_OpenVPN.asp` and
+`www/Advanced_OpenVPNClient_Content.asp`) if OpenVPN is ever updated.
 
 ## Always running, not yet assessed
 
