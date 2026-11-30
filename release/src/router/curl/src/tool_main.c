@@ -225,9 +225,11 @@ static int _check_caller()
 {
 	pid_t ppid, pid;
 	char cmdline[2048];
-	const char *invalid_caller[] = {"/usr/sbin/httpd", "/usr/sbin/lighttpd", "hotplug2", NULL};
+	/* Same two callers stock 386.14_2 blocks; the vendor's newer hotplug2 and
+	 * crond entries would break scripts that work on stock. */
+	const char *invalid_caller[] = {"/usr/sbin/httpd", "/usr/sbin/lighttpd", NULL};
 	const char busybox_caller[] = "/bin/busybox";
-	const char *invalid_busybox[] = {"crond", NULL};
+	const char *invalid_busybox[] = {NULL};
 	const char accept_caller[] = "/bin/sh /usr/sbin/app_";
 	int i, j, flag;
 	FILE *fp, *fp2;
@@ -476,8 +478,8 @@ int main(int argc, char *argv[])
     }
     fclose(fp);
   }
-//  if(_check_caller())
-//    return 0;
+  if(_check_caller())
+    return 0;
 //	if(_check_invalid_dl_path())
 //		return 0;
 #endif
