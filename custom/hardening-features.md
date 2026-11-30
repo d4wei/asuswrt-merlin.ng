@@ -72,9 +72,9 @@ while switched off, and drops out if it does not.
 
 | # | Feature | Flag | Why remove it from the image | Change risk | Decision | Done |
 |---|---|---|---|---|---|---|
-| 1 | ASUS Router app remote connection and AiCloud, as one change | `NATNL_AIHOME`, `NATNL_AICLOUD`, `WEBDAV`, `SMARTSYNCBASE` | Closed tunnel client to ASUS servers, believed to run by default; AiCloud has the worst CVE history of anything here and upstream removed it in 3006.102.7. The two tunnel flags share one build switch (`RTCONFIG_TUNNEL`, set last by the AIHOME block in `release/src-rt/Makefile`), so turning off AIHOME alone also disables AiCloud's tunnel. They cannot be removed as independent steps | Medium: web UI pages reference AiCloud | disable (build) | |
+| 1 | ASUS Router app remote connection, AiCloud, Alexa and IFTTT, as one change | `NATNL_AIHOME`, `NATNL_AICLOUD`, `WEBDAV`, `SMARTSYNCBASE`, `ALEXA`, `IFTTT`, `GOOGLE_ASST` | Closed tunnel client to ASUS servers, believed to run by default; AiCloud has the worst CVE history of anything here and upstream removed it in 3006.102.7. The two tunnel flags share one build switch (`RTCONFIG_TUNNEL`, set last by the AIHOME block in `release/src-rt/Makefile`), so turning off AIHOME alone also disables AiCloud's tunnel. Further down the same file, `IFTTT=y` and `ALEXA=y` each switch the tunnel back on, so the tunnel daemons stay in the image until all of these are off together | Medium: web UI pages reference AiCloud | disable (build) | |
 | 2 | ASUS security daemon | `ASD` | Closed daemon that fetches and applies vendor rule files; runs by default | High as a flag: `ASD=n` also drops `libasc.so`, which the closed `networkmap` and `find_cap` binaries need to start, and AiMesh discovery depends on those. Stop the daemon but keep the library | disable (build), daemon only | |
-| 3 | Alexa / IFTTT / Google Assistant | `ALEXA`, `IFTTT`, `GOOGLE_ASST` | Cloud control channels, never used | Low | disable (build) | |
+| 3 | (merged into 1) | | | | | |
 | 4 | Time Machine | `TIMEMACHINE` | netatalk 3.0.5 with serious known CVEs | Low | disable (build) | |
 | 5 | Samba | `NO_SAMBA=y` | Samba 3.6; a factory reset re-enables sharing. `SAMBA3` only selects the version and does not remove the server | Medium: other USB features and WebDAV build on it | disable (build) | |
 | 6 | PPTP server | `ACCEL_PPTPD` | Broken protocol, never used | Low | disable (build) | |
@@ -84,8 +84,13 @@ while switched off, and drops out if it does not.
 
 Not worth removing unless the live check says otherwise: media server, NFS,
 printer server, USB modem support, SNMP, Tor, routing daemons, IPsec, OpenVPN,
-Instant Guard, notification center. They are off by setting, and OpenVPN in
-particular is woven through the web UI.
+Instant Guard. They are off by setting, and OpenVPN in particular is woven
+through the web UI.
+
+The notification center (`NOTIFICATION_CENTER`) is different: it has no off
+setting and starts at every boot, and `BWDPI=y` forces it on. It cannot simply
+be removed, because the closed AiMesh daemons (`cfg_server`, `cfg_client`) need
+its libraries `libnt.so` and `libwlc_nt_client.so` to start.
 
 mDNS (`MDNS`) stays until it is known whether AiMesh depends on it.
 
@@ -95,6 +100,19 @@ handling, tls-crypt-v2, auth tokens, NTLM proxy). None is reachable while no
 OpenVPN server or client is configured, which is the case here. Options are to
 move to 2.7 with the matching firmware changes, or to leave it; not yet
 decided.
+
+## Always running, not yet assessed
+
+These start regardless of settings and are not covered by anything above.
+None has been examined yet.
+
+- Closed vendor daemons on the LAN: `networkmap` (probes and parses replies
+  from LAN devices), `conn_diag`, `wanduck`, the notification center, `lldpd`
+  (used by AiMesh), `infosvr`.
+- Open-source code that parses traffic from the WAN side and has not been
+  updated in this branch: the busybox DHCP client and NTP client, `odhcp6c`,
+  `pppd` / `rp-pppoe`, `radvd`. Candidates for the next round of ports.
+- The web server `httpd`, which is partly closed.
 
 ## 3. Keep
 
@@ -115,6 +133,9 @@ decided.
   only trusts the old key; this branch adds the new one. If DNSSEC validation
   is on and lookups fail on stock today, that is why.
 - After flashing, and after any factory reset, recheck section 1.
+- First SSH login after flashing: the new dropbear prefers a post-quantum
+  key exchange whose code has never run on this compiler and C library.
+  It compiled; confirm a login actually completes.
 
 ## Firewall
 

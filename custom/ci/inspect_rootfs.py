@@ -19,9 +19,12 @@ Checks, written to stdout as a plain-text report:
      path (following symlinks), never by its internal name alone;
    - every symbol an executable imports must be exported by a library in
      that executable's own dependency closure.
-   Shared objects loaded as plugins may import symbols from the program that
-   loads them, so for those a symbol is only reported when nothing in the
-   image exports it.
+   The libraries an executable loads are checked with it, in that process's
+   closure. A shared object no executable links against is treated as a
+   plugin: the loading program may supply symbols, so one is only reported
+   when nothing in the image exports it.
+   Not checked: ELF symbol versions. Files without a classic hash table
+   (DT_HASH) are reported as unreadable.
 4. Packed image (optional). The .trx must have a valid header and checksum,
    carry the expected model name, and contain the exact root filesystem
    image that was built from the inspected directory.
@@ -204,7 +207,8 @@ class Image:
         return path is not None and os.path.isfile(self.host(path))
 
     def files(self):
-        for dirpath, _dirs, names in os.walk(self.root):
+        for dirpath, dirs, names in os.walk(self.root):
+            dirs.sort()
             for name in sorted(names):
                 host = os.path.join(dirpath, name)
                 if os.path.islink(host) or not os.path.isfile(host):
@@ -251,28 +255,27 @@ def check_required(image, required, report):
 def check_versions(image, expected, report):
     print("\n== Component versions ==")
     paths = list(image.files())
+    for label in sorted(set(expected) - set(probe[0] for probe in VERSION_PROBES)):
+        report.problem("version %s: listed as expected but there is no probe for it" % label)
     for label, pattern, regex in VERSION_PROBES:
-        found, where = None, None
-        for path in paths:
-            if not re.search(pattern, path):
-                continue
-            where = path
+        want = expected.get(label)
+        matches = [path for path in paths if re.search(pattern, path)]
+        if not matches:
+            report.problem("version %s: no file matches %s" % (label, pattern))
+        # Every copy must be right: a stale copy earlier in the library
+        # search path would be the one the router loads.
+        for path in matches:
             with open(image.host(path), "rb") as handle:
                 match = re.search(regex, handle.read())
-            if match:
-                found = match.group(1).decode("ascii", "replace")
-                break
-        want = expected.get(label)
-        if where is None:
-            report.problem("version %s: no file matches %s" % (label, pattern))
-        elif found is None:
-            report.problem("version %s: no version string in %s" % (label, where))
-        elif want is None:
-            print("info     %-10s %s (no expectation)" % (label, found))
-        elif found != want:
-            report.problem("version %s: found %s, expected %s" % (label, found, want))
-        else:
-            print("ok       %-10s %s" % (label, found))
+            found = match.group(1).decode("ascii", "replace") if match else None
+            if found is None:
+                report.problem("version %s: no version string in %s" % (label, path))
+            elif want is None:
+                print("info     %-10s %s in %s (no expectation)" % (label, found, path))
+            elif found != want:
+                report.problem("version %s: %s has %s, expected %s" % (label, path, found, want))
+            else:
+                print("ok       %-10s %s in %s" % (label, found, path))
     # dnsmasq links nettle statically, so there is no nettle file to probe;
     # instead confirm DNSSEC support was actually compiled in.
     for path in paths:
@@ -330,29 +333,44 @@ def check_elves(image, report):
     for elf in elves.values():
         everything |= elf.defined
 
+    # Libraries that some executable loads are checked as part of that
+    # executable. Anything else is treated as a plugin.
+    closures = {}
+    loaded_by_executable = set()
+    for path, elf in elves.items():
+        if elf.has_dynamic:
+            closures[path] = closure(path)
+            if elf.interp is not None:
+                loaded_by_executable |= set(closures[path][0])
+
     checked = 0
-    for path in sorted(elves):
+    for path in sorted(closures):
         elf = elves[path]
-        if not elf.has_dynamic:
-            continue
         checked += 1
+        libraries, missing = closures[path]
         if elf.interp is not None and image.resolve(elf.interp) not in elves:
             report.problem("%s: interpreter %s is not in the image" % (path, elf.interp))
-        libraries, missing = closure(path)
         for owner, name in missing:
             via = "" if owner == path else " (via %s)" % owner
             report.problem("%s: needs %s, not found in the library path%s" % (path, name, via))
+        if missing:
+            continue  # the missing library explains any unresolved symbols
         available = set(elf.defined)
         for library in libraries:
             available |= elves[library].defined
-        if missing:
-            continue  # the missing library explains any unresolved symbols
-        unresolved = elf.undefined - available
-        if elf.interp is None:
-            # A plugin: the loading program may supply the rest.
-            unresolved -= everything
-        for symbol in sorted(unresolved):
-            report.problem("%s: imports %s, which nothing it loads exports" % (path, symbol))
+        if elf.interp is not None:
+            # Everything this process loads must resolve inside the process.
+            for member in [path] + libraries:
+                for symbol in sorted(elves[member].undefined - available):
+                    via = "" if member == path else " (in %s)" % member
+                    report.problem(
+                        "%s: imports %s, which nothing it loads exports%s" % (path, symbol, via)
+                    )
+        elif path not in loaded_by_executable:
+            # A plugin: the program that loads it may supply the rest, so
+            # only report symbols nothing in the image exports.
+            for symbol in sorted(elf.undefined - available - everything):
+                report.problem("%s: plugin imports %s, which nothing exports" % (path, symbol))
     print("%d dynamic ELF files checked" % checked)
 
 
