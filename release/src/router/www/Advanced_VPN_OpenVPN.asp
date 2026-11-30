@@ -1556,6 +1556,7 @@ function handle_ipv6_submit_settings(){
 									<div class="formfonttitle"><#BOP_isp_heart_item#> - OpenVPN</div>
 									<div id="divSwitchMenu" style="margin-top:-40px;float:right;"></div>
 									<div style="margin:10px 0 10px 5px;" class="splitLine"></div>
+									<div class="formfontdesc" style="color:#FFCC00;"><b>Security notice:</b> this custom firmware ships OpenVPN 2.6.19, which is missing security fixes released in the OpenVPN 2.7 series during 2026. Leave OpenVPN switched off on this router until the firmware carries a newer OpenVPN.</div>
 									<div id="privateIP_notes" class="formfontdesc" style="display:none;color:#FFCC00;"></div>
 									<table width="100%" border="1" align="center" cellpadding="4" cellspacing="0" bordercolor="#6b8fa3" class="FormTable">
 										<thead>

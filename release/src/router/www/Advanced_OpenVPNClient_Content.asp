@@ -941,6 +941,7 @@ function refreshVPNIP() {
                 <div class="formfonttitle">OpenVPN Client Settings</div>
 		<div id="divSwitchMenu" style="margin-top:-40px;float:right;"></div>
 		<div style="margin:10px 0 10px 5px;" class="splitLine"></div>
+		<div class="formfontdesc" style="color:#FFCC00;"><b>Security notice:</b> this custom firmware ships OpenVPN 2.6.19, which is missing security fixes released in the OpenVPN 2.7 series during 2026. Leave OpenVPN switched off on this router until the firmware carries a newer OpenVPN.</div>
 		<div class="formfontdesc">
                         <p>Before starting the service make sure you properly configure it, including
                            the required keys,<br>otherwise you will be unable to turn it on.
