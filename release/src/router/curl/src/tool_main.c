@@ -230,31 +230,12 @@ static int _check_caller()
 	const char *invalid_caller[] = {"/usr/sbin/httpd", "/usr/sbin/lighttpd", NULL};
 	const char busybox_caller[] = "/bin/busybox";
 	const char *invalid_busybox[] = {NULL};
-	const char accept_caller[] = "/bin/sh /usr/sbin/app_";
 	int i, j, flag;
 	FILE *fp, *fp2;
 	char path[128], line[512];
 
-	//check accept list first
-	pid = getpid();
-	while(_get_cmdline(pid, cmdline, sizeof(cmdline)) > 0)
-	{
-		if(!strncmp(cmdline, accept_caller, strlen(accept_caller)))
-		{
-			fp = fopen("/jffs/curllst", "a");
-			if(fp)
-			{
-				fprintf(fp, "[%u]accept caller(app_)\n", (unsigned)time(NULL));
-				fclose(fp);
-			}
-			return 0;
-		}
-		ppid = _get_ppid(pid);
-		pid = ppid;
-		if(!ppid)
-			break;
-	}
-
+	/* No accept list: as in stock 386.14_2, a blocked web daemon anywhere in
+	 * the ancestry decides the result, even below a /usr/sbin/app_ helper. */
 	pid = getpid();
 	while(_get_process_path(pid, cmdline, sizeof(cmdline)) > 0)
 	{
