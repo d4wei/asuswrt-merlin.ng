@@ -7487,7 +7487,7 @@ wget/Makefile: wget/Makefile.in
 		LDFLAGS="$(EXTRALDFLAGS) -Wl,--gc-sections -L$(STAGEDIR)/usr/lib -pthread"
 
 wget: openssl zlib wget/Makefile
-	$(MAKE) -C $@ $(PARALLEL_BUILD)
+	$(MAKE) -C $@ $(PARALLEL_BUILD) ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true
 
 wget-clean:
 	[ ! -f wget/Makefile ] || $(MAKE) -C wget distclean
