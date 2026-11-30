@@ -1,12 +1,16 @@
 # Paths that must exist in the image, after following symlinks.
 # A missing entry here means a core service cannot start.
+# `path -> target` also requires the path to lead to exactly that file.
+# /sbin/preinit is the kernel's init; cfg_client is the AiMesh node daemon.
 /sbin/rc
+/sbin/preinit -> /sbin/rc
 /usr/sbin/httpd
 /usr/sbin/dnsmasq
-/usr/sbin/dropbear
+/usr/sbin/dropbear -> /usr/bin/dropbearmulti
 /usr/bin/dropbearmulti
 /usr/sbin/miniupnpd
 /usr/sbin/cfg_server
+/usr/sbin/cfg_client
 /usr/sbin/networkmap
 /usr/lib/libcrypto.so.1.1
 /usr/lib/libssl.so.1.1

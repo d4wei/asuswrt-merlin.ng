@@ -72,7 +72,7 @@ while switched off, and drops out if it does not.
 
 | # | Feature | Flag | Why remove it from the image | Change risk | Decision | Done |
 |---|---|---|---|---|---|---|
-| 1 | ASUS Router app remote connection, AiCloud, Alexa and IFTTT, as one change | `NATNL_AIHOME`, `NATNL_AICLOUD`, `WEBDAV`, `SMARTSYNCBASE`, `ALEXA`, `IFTTT`, `GOOGLE_ASST` | Closed tunnel client to ASUS servers, believed to run by default; AiCloud has the worst CVE history of anything here and upstream removed it in 3006.102.7. The two tunnel flags share one build switch (`RTCONFIG_TUNNEL`, set last by the AIHOME block in `release/src-rt/Makefile`), so turning off AIHOME alone also disables AiCloud's tunnel. Further down the same file, `IFTTT=y` and `ALEXA=y` each switch the tunnel back on, so the tunnel daemons stay in the image until all of these are off together | Medium: web UI pages reference AiCloud | disable (build) | |
+| 1 | ASUS Router app remote connection, AiCloud, Alexa and IFTTT, as one change | `NATNL_AIHOME`, `NATNL_AICLOUD`, `WEBDAV`, `SMARTSYNCBASE`, `ALEXA`, `IFTTT`, `GOOGLE_ASST` | Closed tunnel client to ASUS servers, believed to run by default; AiCloud has the worst CVE history of anything here and upstream removed it in 3006.102.7. The two tunnel flags share one build switch (`RTCONFIG_TUNNEL`, set last by the AIHOME block in `release/src-rt/Makefile`), so turning off AIHOME alone also disables AiCloud's tunnel. Further down the same file, `IFTTT=y` and `ALEXA=y` each switch the tunnel back on, so the tunnel daemons stay in the image until all of these are off together. Turning the tunnel off also stops `libws.so` being installed, and the notification center's `nt_monitor` and `nt_center` need it: keep that library in the image independently of the tunnel | Medium: web UI pages reference AiCloud | disable (build) | |
 | 2 | ASUS security daemon | `ASD` | Closed daemon that fetches and applies vendor rule files; runs by default | High as a flag: `ASD=n` also drops `libasc.so`, which the closed `networkmap` and `find_cap` binaries need to start, and AiMesh discovery depends on those. Stop the daemon but keep the library | disable (build), daemon only | |
 | 3 | (merged into 1) | | | | | |
 | 4 | Time Machine | `TIMEMACHINE` | netatalk 3.0.5 with serious known CVEs | Low | disable (build) | |
@@ -111,12 +111,17 @@ These start regardless of settings and are not covered by anything above.
 None has been examined yet.
 
 - Closed vendor daemons on the LAN: `networkmap` (probes and parses replies
-  from LAN devices), `conn_diag`, `wanduck`, the notification center, `lldpd`
-  (used by AiMesh), `infosvr`.
-- Open-source code that parses traffic from the WAN side and has not been
-  updated in this branch: the busybox DHCP client and NTP client, `odhcp6c`,
-  `pppd` / `rp-pppoe`, `radvd`. Candidates for the next round of ports.
+  from LAN devices), `conn_diag`, the notification center.
+- LAN-facing daemons whose source is in the tree and can be reviewed:
+  `wanduck`, `lldpd` (used by AiMesh), `infosvr`. They may still link closed
+  objects.
 - The web server `httpd`, which is partly closed.
+- Open-source code that parses traffic from the WAN side and has not been
+  updated in this branch. Which of these run depends on the WAN setup, so
+  check that before spending effort: the busybox DHCP client and NTP client
+  (the usual case), `odhcp6c` (only with IPv6 on the WAN), `pppd` and
+  `rp-pppoe` (only with a PPPoE WAN). Router advertisements on the LAN come
+  from dnsmasq, which is already updated; `radvd` is not started.
 
 ## 3. Keep
 
@@ -130,16 +135,22 @@ None has been examined yet.
 ## Before flashing
 
 - SSH: the updated dropbear no longer accepts RSA keys with SHA-1 signatures
-  or the group14-SHA-1 key exchange. If SSH is key-only, confirm the client
-  logs in with an Ed25519 key or RSA with SHA-2 first, or keep password login
-  enabled for the first boot.
+  or the group14-SHA-1 key exchange. A successful login on stock proves
+  nothing, because stock still accepts both, and a missing common key
+  exchange fails before any password or key is tried. Run `ssh -v` against
+  the router now and confirm the client offers a modern key exchange
+  (curve25519 or a group14-SHA-256 one) and an Ed25519 or RSA-SHA-2 key.
 - DNSSEC: the root zone's signing key was replaced in 2026. Stock 386.14_2
-  only trusts the old key; this branch adds the new one. If DNSSEC validation
-  is on and lookups fail on stock today, that is why.
+  only trusts the old key; this branch adds the new one. That matters only
+  when the router validates itself. With DNS Privacy (DoT) in strict DNSSEC
+  mode the router relays the upstream resolver's verdict instead, and the
+  trust anchor plays no part.
 - After flashing, and after any factory reset, recheck section 1.
 - First SSH login after flashing: the new dropbear prefers a post-quantum
   key exchange whose code has never run on this compiler and C library.
-  It compiled; confirm a login actually completes.
+  It compiled; confirm a login actually completes, and check in `ssh -v`
+  that the negotiated key exchange was the `mlkem768x25519` one. A login
+  over a classical exchange leaves the new code untested.
 
 ## Firewall
 

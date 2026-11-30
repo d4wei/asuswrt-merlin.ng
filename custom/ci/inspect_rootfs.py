@@ -90,6 +90,10 @@ class Elf:
         self.has_dynamic = False
         if self.type == ET_REL:
             return
+        if self.type not in (ET_EXEC, ET_DYN):
+            raise ElfError("unexpected ELF type %d" % self.type)
+        if phnum == 0 or phentsize < 32:
+            raise ElfError("no usable program header table")
         loads, dynamic = [], None
         for index in range(phnum):
             off = phoff + index * phentsize
@@ -105,6 +109,8 @@ class Elf:
             elif p_type == PT_INTERP:
                 raw = data[p_offset : p_offset + p_filesz]
                 self.interp = raw.split(b"\x00")[0].decode("ascii", "replace")
+        if not loads:
+            raise ElfError("no loadable segment")
         if dynamic is None:
             return
         self.has_dynamic = True
@@ -243,13 +249,26 @@ def read_list(path):
 
 
 def check_required(image, required, report):
+    """Each entry is `path` or `path -> target`.
+
+    The path must resolve to a regular file in the image; with a target, it
+    must resolve to exactly that file. Anything under a bin or sbin directory
+    must also be executable.
+    """
     print("== Required paths ==")
-    for path in required:
+    for entry in required:
+        path, _, want = [part.strip() for part in entry.partition("->")]
         target = image.resolve(path)
         if not image.is_file(target):
             report.problem("required path %s is missing or dangling" % path)
-        else:
-            print("ok       %s%s" % (path, "" if target == path else " -> " + target))
+            continue
+        if want and target != want:
+            report.problem("required path %s leads to %s, expected %s" % (path, target, want))
+            continue
+        if re.search(r"/s?bin/[^/]+$", target) and not os.access(image.host(target), os.X_OK):
+            report.problem("required path %s leads to %s, which is not executable" % (path, target))
+            continue
+        print("ok       %s%s" % (path, "" if target == path else " -> " + target))
 
 
 def check_versions(image, expected, report):
@@ -302,11 +321,11 @@ def check_elves(image, report):
         except (ElfError, ValueError, struct.error) as error:
             report.problem("%s: unreadable ELF (%s)" % (path, error))
             continue
-        if elf.type == ET_REL:
-            continue  # kernel modules and object files
         if elf.machine != EM_ARM:
             report.problem("%s: built for machine type %d, not ARM" % (path, elf.machine))
             continue
+        if elf.type == ET_REL:
+            continue  # kernel modules: architecture checked, no userspace linkage
         elves[path] = elf
 
     def find_library(name, origin):
@@ -384,29 +403,41 @@ def check_trx(trx_path, rootfs_image, model, report):
     if len(trx) < 28 or trx[:4] != b"HDR0":
         report.problem("%s: not a TRX image (bad magic)" % name)
         return
-    length, crc, _flags, off_a, off_b, off_c = struct.unpack_from("<6I", trx, 4)
-    if length > len(trx):
-        report.problem("%s: header length %d exceeds file size %d" % (name, length, len(trx)))
+    length, crc, _flags, kernel_off, rootfs_off, _third = struct.unpack_from("<6I", trx, 4)
+    if length < 28 + 64 or length > len(trx):
+        report.problem("%s: header length %d does not fit file size %d" % (name, length, len(trx)))
         return
     actual = ~zlib.crc32(trx[12:length]) & 0xFFFFFFFF
     if actual != crc:
         report.problem("%s: checksum mismatch (header %08x, computed %08x)" % (name, crc, actual))
     else:
         print("ok       header and checksum valid, %d bytes" % length)
-    if model.upper().encode("ascii") not in trx[-256:].upper() and model.upper().encode(
-        "ascii"
-    ) not in trx[:length].upper():
-        report.problem("%s: model name %s not found in the image" % (name, model))
+
+    # The firmware reads the model from a fixed field: 12 bytes, 4 bytes into
+    # the 64-byte trailer that ends the checksummed image.
+    product = trx[length - 60 : length - 48].split(b"\x00")[0].decode("ascii", "replace")
+    if product.upper() != model.upper():
+        report.problem("%s: product ID in the trailer is %r, expected %s" % (name, product, model))
+    else:
+        print("ok       product ID %s" % product)
+
+    # The boot loader takes the kernel from the first offset and the root
+    # filesystem from the second; both must lie inside the checksummed image.
     with open(rootfs_image, "rb") as handle:
         rootfs = handle.read()
-    position = -1
-    for offset in (off_a, off_b, off_c):
-        if offset and trx[offset : offset + len(rootfs)] == rootfs:
-            position = offset
-    if position < 0:
-        report.problem("%s: does not contain the root filesystem image that was built" % name)
+    if not 28 <= kernel_off < rootfs_off:
+        report.problem(
+            "%s: bad partition offsets (kernel %d, root filesystem %d)"
+            % (name, kernel_off, rootfs_off)
+        )
+    elif rootfs_off + len(rootfs) > length:
+        report.problem("%s: root filesystem partition runs past the checksummed image" % name)
+    elif trx[rootfs_off : rootfs_off + len(rootfs)] != rootfs:
+        report.problem(
+            "%s: root filesystem partition is not the image that was built and inspected" % name
+        )
     else:
-        print("ok       contains the built root filesystem image at offset %d" % position)
+        print("ok       root filesystem partition at offset %d is the built image" % rootfs_off)
 
 
 def main():
